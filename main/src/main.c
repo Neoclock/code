@@ -17,7 +17,21 @@
 display_t display = {};
 ds1302_t device = {};
 SemaphoreHandle_t display_mutex;
-int last_min = -200;
+
+SemaphoreHandle_t alarm_mutex;
+int alarm_now = 0;
+int alarm_min = 28;
+int alarm_hour = 18;
+
+#define DS_CLK 19
+#define DS_IO 18
+#define DS_RST 5
+
+#define ALARM_PIN 15
+
+#define BUTTON_BLUE_PIN   35
+#define BUTTON_RED_PIN    32
+#define BUTTON_YELLOW_PIN 33
 
 void display_process(void *) {
 	while(1)
@@ -29,21 +43,45 @@ void display_process(void *) {
 	}
 }
 
+void display_time(struct tm *ts) {
+	display_panel_text_t panel_text;
+	display_tube_text_t tube_text;
+	snprintf(panel_text, 5, "%02i%02i", ts->tm_hour, ts->tm_min);
+	snprintf(tube_text, 17, "%02i.%02i.%04i", 
+			ts->tm_mday, ts->tm_mon+1, ts->tm_year+1900);
+	xSemaphoreTake(display_mutex, portMAX_DELAY);
+	display_panel_set_text(&display.panel, panel_text);
+	display_tube_set_text(&display.tube, tube_text);
+	display_panel_set_mnemonic(&display.panel, ts->tm_sec&1, 
+			DISPLAY_PANEL_MNEMONIC_UDOT | DISPLAY_PANEL_MNEMONIC_LDOT);
+	xSemaphoreGive(display_mutex);
+}
+
 void clock_process(void *) {
 	while (1) {
 		time_t current_time = time(NULL);
 		struct tm *ts = localtime(&current_time);
-		display_panel_text_t panel_text;
-		display_tube_text_t tube_text;
-		snprintf(panel_text, 5, "%02i%02i", ts->tm_hour, ts->tm_min);
-		snprintf(tube_text, 17, "%02i.%02i.%04i", 
-				ts->tm_mday, ts->tm_mon+1, ts->tm_year+1900);
-		xSemaphoreTake(display_mutex, portMAX_DELAY);
-		display_panel_set_text(&display.panel, panel_text);
-		display_tube_set_text(&display.tube, tube_text);
-		display_panel_set_mnemonic(&display.panel, ts->tm_sec&1, DISPLAY_PANEL_MNEMONIC_UDOT | DISPLAY_PANEL_MNEMONIC_LDOT);
-		xSemaphoreGive(display_mutex);
-		last_min = ts->tm_min;
+		display_time(ts);
+
+		if (xSemaphoreTake(alarm_mutex, portMAX_DELAY) != pdTRUE) continue;
+		static bool alarm_stopped = false;
+		if (ts->tm_min == alarm_min && ts->tm_hour == alarm_hour) {
+			if (!alarm_stopped) {
+				ESP_LOGI("clock_process", "alarm start");
+				alarm_now = 1;
+			}
+		} else {
+			alarm_stopped = false;
+		}
+		if (alarm_now) {
+			if (gpio_get_level(BUTTON_RED_PIN)) {
+				ESP_LOGI("clock_process", "alarm stop");
+				alarm_now = 0;
+				alarm_stopped = true;
+			}
+		}
+		xSemaphoreGive(alarm_mutex);
+
 		vTaskDelay(pdMS_TO_TICKS(1000));
 	}
 }
@@ -73,11 +111,7 @@ void time_update(void *) {
 		vTaskDelay(pdMS_TO_TICKS(1000*60*60));
 }
 
-#define DS_CLK 19
-#define DS_IO 18
-#define DS_RST 5
-
-const uint16_t ussr_anthem_16th[416] = {
+const uint16_t music[416] = {
 	392, 392, 392, 392,
 	523, 523, 523, 523, 523, 523, 523, 523, 392, 392, 392, 440, 494, 494, 494, 494,
 	330, 330, 330, 330, 330, 330, 330, 330, 440, 440, 440, 440, 440, 440, 440, 440,
@@ -107,10 +141,70 @@ const uint16_t ussr_anthem_16th[416] = {
 	  0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0
 };
 
+void alarm_process(void *) {
+	gpio_set_direction(15, GPIO_MODE_OUTPUT);
+	ledc_channel_config(&(ledc_channel_config_t)
+			{
+			.gpio_num = ALARM_PIN,
+			.speed_mode = LEDC_HIGH_SPEED_MODE,
+			.channel = LEDC_CHANNEL_1,
+			.timer_sel = LEDC_TIMER_1,
+			.duty = 0
+			});
+	//ledc_set_duty(LEDC_HIGH_SPEED_MODE, LEDC_CHANNEL_1, 0);
+	ledc_timer_config(&(const ledc_timer_config_t)
+		{
+		.speed_mode = LEDC_HIGH_SPEED_MODE,
+		.duty_resolution = LEDC_TIMER_16_BIT,
+		.timer_num = LEDC_TIMER_1,
+		.freq_hz = music[0],
+		.clk_cfg = RMT_CLK_SRC_APB
+		});
+	static size_t alarm_pos = 0;
+	ESP_LOGI("alarm_process", "alarm process run");
+	while (1) {
+		if (xSemaphoreTake(alarm_mutex, portMAX_DELAY) != pdTRUE) continue;
+		if (!alarm_now) {
+			if (alarm_pos != 0) {
+				ledc_set_duty(LEDC_HIGH_SPEED_MODE, LEDC_CHANNEL_1, 0);
+				ledc_update_duty(LEDC_HIGH_SPEED_MODE, LEDC_CHANNEL_1);
+				ESP_LOGI("alarm_process", "alarm stop");
+				alarm_pos = 0;
+			}
+		} else {
+			if (alarm_pos == 0) {
+				ESP_LOGI("alarm_process", "alarm start");
+				ledc_set_duty(LEDC_HIGH_SPEED_MODE, LEDC_CHANNEL_1, 32000);
+				ledc_update_duty(LEDC_HIGH_SPEED_MODE, LEDC_CHANNEL_1);
+				ledc_set_freq(LEDC_HIGH_SPEED_MODE, LEDC_TIMER_1, music[alarm_pos++]);
+			} else if (music[alarm_pos] != 0) {
+				ledc_set_freq(LEDC_HIGH_SPEED_MODE, LEDC_TIMER_1, music[alarm_pos++]);
+			} else {
+				ledc_set_duty(LEDC_HIGH_SPEED_MODE, LEDC_CHANNEL_1, 0);
+				alarm_pos = 0;
+			}
+		}
+		xSemaphoreGive(alarm_mutex);
+		if (alarm_pos == 0) {
+			vTaskDelay(pdMS_TO_TICKS(1000));
+		} else {
+			vTaskDelay(pdMS_TO_TICKS(197));
+		}
+	}
+}
 
+void app_main(void) {
+	gpio_config_t button_conf = {
+		.pin_bit_mask = //(1ULL << BUTTON_BLUE_PIN) |
+		                (1ULL << BUTTON_RED_PIN)  |
+		                (1ULL << BUTTON_YELLOW_PIN),
+		.mode = GPIO_MODE_INPUT,
+		.pull_up_en = GPIO_PULLUP_ENABLE,
+		.pull_down_en = GPIO_PULLDOWN_DISABLE,
+		.intr_type = GPIO_INTR_DISABLE
+	};
+	gpio_config(&button_conf);
 
-void app_main(void)
-{
 	ds1302_init(&device, DS_CLK, DS_IO, DS_RST);
 	ds1302_write_byte(&device, 0, REGION_CLOCK, REG_CONTROL);
     setenv("TZ", "MSK-3", 1);
@@ -124,9 +218,16 @@ void app_main(void)
 		ESP_LOGE("main", "Failed to create mutex");
 		return;
 	}
+	alarm_mutex = xSemaphoreCreateMutex();
+	if (!alarm_mutex) {
+		ESP_LOGE("main", "Failed to create mutex");
+		return;
+	}
 
 	display = display_init((display_pinout_t){ .latch = 14, .clock = 12, .data = 27, .pwm = 13 });
 
+	ESP_LOGI("main", "alarm_process run");
+	xTaskCreate(alarm_process, "alarm_process", 4096, NULL, 5, NULL);
 	ESP_LOGI("main", "clock_process run");
 	xTaskCreate(clock_process, "clock_process", 4096, NULL, 6, NULL);
 	ESP_LOGI("main", "time_update_run");

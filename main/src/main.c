@@ -20,8 +20,8 @@ SemaphoreHandle_t display_mutex;
 
 SemaphoreHandle_t alarm_mutex;
 int alarm_now = 0;
-int alarm_min = 28;
-int alarm_hour = 18;
+int alarm_min = -1;
+int alarm_hour = -1;
 
 #define DS_CLK 19
 #define DS_IO 18
@@ -29,9 +29,12 @@ int alarm_hour = 18;
 
 #define ALARM_PIN 15
 
-#define BUTTON_BLUE_PIN   35
+#define BUTTON_BLACK_PIN   25
 #define BUTTON_RED_PIN    32
 #define BUTTON_YELLOW_PIN 33
+
+#define DS1302_SETTINGS_MAGIC1 0xDE
+#define DS1302_SETTINGS_MAGIC2 0xAD
 
 void display_process(void *) {
 	while(1)
@@ -54,35 +57,172 @@ void display_time(struct tm *ts) {
 	display_tube_set_text(&display.tube, tube_text);
 	display_panel_set_mnemonic(&display.panel, ts->tm_sec&1, 
 			DISPLAY_PANEL_MNEMONIC_UDOT | DISPLAY_PANEL_MNEMONIC_LDOT);
+	display_panel_set_mnemonic(&display.panel, alarm_min >= 0,
+			DISPLAY_PANEL_MNEMONIC_CLOCK);
 	xSemaphoreGive(display_mutex);
 }
 
+// Return true on release
+bool is_button_pressed(int button) {
+	static bool button_states[3] = {};
+	int button_id = 0;
+	switch(button) {
+		case BUTTON_YELLOW_PIN: button_id = 0; break;
+		case BUTTON_RED_PIN: button_id = 1; break;
+		case BUTTON_BLACK_PIN: button_id = 2; break;
+		default: assert(0);
+	}
+	if (gpio_get_level(button)) {
+		if (button_states[button_id]) return false;
+		else {
+			button_states[button_id] = true;
+			return false;
+		}
+	} else {
+		if (!button_states[button_id]) return false;
+		else {
+			button_states[button_id] = false;
+			return true;
+		}
+	}
+}
+
+void save_alarm_settings() {
+	uint8_t ds1302_ram[31] = {
+		DS1302_SETTINGS_MAGIC1,
+		DS1302_SETTINGS_MAGIC2,
+		(alarm_hour >= 0) ? alarm_hour : 0xff,
+		(alarm_min  >= 0) ? alarm_min  : 0xff,
+	};
+	ds1302_write_burst(&device, ds1302_ram, REGION_RAM);
+}
+
+void load_alarm_alarm_settings() {
+	uint8_t ds1302_ram[31] = {};
+	ds1302_read_burst(&device, ds1302_ram, REGION_RAM);
+	if (ds1302_ram[0] == DS1302_SETTINGS_MAGIC1 && 
+		ds1302_ram[1] == DS1302_SETTINGS_MAGIC2) {
+		if (ds1302_ram[2] < 24) alarm_hour = ds1302_ram[2];
+		else alarm_hour = -1;
+		if (ds1302_ram[3] < 60) alarm_min = ds1302_ram[3];
+		else alarm_min = -1;
+	} else {
+		alarm_hour = -1;
+		alarm_min = -1;
+		ESP_LOGI("alarm_settings", "Bad magics in ram, probably reset");
+	}
+}
+
 void clock_process(void *) {
+	bool settings_mode = false;
+	bool alarm_stopped = false;
+	bool alarm_state = alarm_hour >= 0;
+	bool blink_state = false;
+	enum {
+		SETTINGS_HOURS,
+		SETTINGS_MINUTES,
+		SETTINGS_ALARM
+	} setting_pos;
 	while (1) {
 		time_t current_time = time(NULL);
 		struct tm *ts = localtime(&current_time);
-		display_time(ts);
+		if (!settings_mode) {
+			display_time(ts);
 
-		if (xSemaphoreTake(alarm_mutex, portMAX_DELAY) != pdTRUE) continue;
-		static bool alarm_stopped = false;
-		if (ts->tm_min == alarm_min && ts->tm_hour == alarm_hour) {
-			if (!alarm_stopped) {
-				ESP_LOGI("clock_process", "alarm start");
-				alarm_now = 1;
+			if (xSemaphoreTake(alarm_mutex, portMAX_DELAY) != pdTRUE) continue;
+			if (ts->tm_min == alarm_min && ts->tm_hour == alarm_hour) {
+				if (!alarm_stopped) {
+					ESP_LOGI("clock_process", "alarm start");
+					alarm_now = 1;
+				}
+			} else {
+				alarm_stopped = false;
 			}
+			if (alarm_now) {
+				if (gpio_get_level(BUTTON_RED_PIN)) {
+					ESP_LOGI("clock_process", "alarm stop");
+					alarm_now = 0;
+					alarm_stopped = true;
+				}
+				xSemaphoreTake(display_mutex, portMAX_DELAY);
+				display_panel_set_text(&display.panel, "CCCP");
+				display_tube_set_text(&display.tube, " GOIDA  \0\0\0\0\0\0\0\0");
+				xSemaphoreGive(display_mutex);
+			}
+			xSemaphoreGive(alarm_mutex);
+
+			if (is_button_pressed(BUTTON_BLACK_PIN)) {
+				ESP_LOGI("clock_process", "settings_mode enabled");
+				settings_mode = true;
+				setting_pos = SETTINGS_HOURS;
+				if (alarm_hour < 0) alarm_hour = 0;
+				if (alarm_min < 0) alarm_min = 0;
+			}
+			vTaskDelay(pdMS_TO_TICKS(1000));
 		} else {
-			alarm_stopped = false;
-		}
-		if (alarm_now) {
-			if (gpio_get_level(BUTTON_RED_PIN)) {
-				ESP_LOGI("clock_process", "alarm stop");
-				alarm_now = 0;
-				alarm_stopped = true;
+			display_panel_text_t panel_text;
+			display_tube_text_t tube_text;
+			snprintf(panel_text, 5, "%02i%02i", alarm_hour, alarm_min);
+			snprintf(tube_text, 17, "%02i.%02i.%04i", 
+			ts->tm_mday, ts->tm_mon+1, ts->tm_year+1900);
+			bool alarm_display = alarm_state;
+			switch(setting_pos) {
+				case SETTINGS_HOURS: {
+					if (blink_state) {
+						panel_text[0] = ' ';
+						panel_text[1] = ' ';
+					}
+					if (is_button_pressed(BUTTON_YELLOW_PIN)) alarm_hour -= 1;
+					if (is_button_pressed(BUTTON_BLACK_PIN)) alarm_hour += 1;
+					if (alarm_hour < 0) alarm_hour = 23;
+					else if (alarm_hour > 23) alarm_hour = 0;
+					if (is_button_pressed(BUTTON_RED_PIN)) setting_pos = SETTINGS_MINUTES;
+				}
+				break;
+				case SETTINGS_MINUTES: {
+					if (blink_state) {
+						panel_text[2] = ' ';
+						panel_text[3] = ' ';
+					}
+					if (is_button_pressed(BUTTON_YELLOW_PIN)) alarm_min -= 1;
+					if (is_button_pressed(BUTTON_BLACK_PIN)) alarm_min += 1;
+					if (alarm_min < 0) alarm_min = 59;
+					else if (alarm_min > 59) alarm_min = 0;
+					if (is_button_pressed(BUTTON_RED_PIN)) setting_pos = SETTINGS_ALARM;
+				}
+				break;
+				case SETTINGS_ALARM: {
+					if (blink_state) {
+						alarm_display = false;
+					} else {
+						alarm_display = true;
+					}
+					if (is_button_pressed(BUTTON_YELLOW_PIN)) alarm_state = !alarm_state;
+					if (is_button_pressed(BUTTON_BLACK_PIN)) alarm_state = !alarm_state;
+					if (!alarm_state) alarm_display = false;
+					if (is_button_pressed(BUTTON_RED_PIN)) {
+						settings_mode = false;
+						alarm_stopped = false;
+						if (!alarm_state) {
+							alarm_hour = -1;
+							alarm_min = -1;
+						}
+						save_alarm_settings();
+					}
+				}
+				break;
 			}
+			xSemaphoreTake(display_mutex, portMAX_DELAY);
+			display_panel_set_mnemonic(&display.panel, alarm_display,
+					DISPLAY_PANEL_MNEMONIC_CLOCK);
+			display_tube_set_mnemonic(&display.tube, settings_mode,
+					DISPLAY_TUBE_MNEMONIC_CIRCLE);
+			display_panel_set_text(&display.panel, panel_text);
+			display_tube_set_text(&display.tube, tube_text);
+			xSemaphoreGive(display_mutex);
+			blink_state = !blink_state;
+			vTaskDelay(pdMS_TO_TICKS(100));
 		}
-		xSemaphoreGive(alarm_mutex);
-
-		vTaskDelay(pdMS_TO_TICKS(1000));
 	}
 }
 
@@ -195,7 +335,7 @@ void alarm_process(void *) {
 
 void app_main(void) {
 	gpio_config_t button_conf = {
-		.pin_bit_mask = //(1ULL << BUTTON_BLUE_PIN) |
+		.pin_bit_mask = (1ULL << BUTTON_BLACK_PIN) |
 		                (1ULL << BUTTON_RED_PIN)  |
 		                (1ULL << BUTTON_YELLOW_PIN),
 		.mode = GPIO_MODE_INPUT,
@@ -207,6 +347,7 @@ void app_main(void) {
 
 	ds1302_init(&device, DS_CLK, DS_IO, DS_RST);
 	ds1302_write_byte(&device, 0, REGION_CLOCK, REG_CONTROL);
+	load_alarm_alarm_settings();
     setenv("TZ", "MSK-3", 1);
 	tzset();
 	struct tm ts = {};

@@ -8,9 +8,14 @@
 #include <sys/time.h>
 #include "protocol_examples_common.h"
 #include "nvs_flash.h"
+#include "esp_netif_sntp.h"
 #include "esp_sntp.h"
+#include "ds1302.h"
+#include "driver/ledc.h"
+#include "driver/gpio.h"
 
 display_t display = {};
+ds1302_t device = {};
 SemaphoreHandle_t display_mutex;
 int last_min = -200;
 
@@ -43,49 +48,75 @@ void clock_process(void *) {
 	}
 }
 
+void time_sync_callback(struct timeval *tv) {
+	struct tm tim;
+	localtime_r(&tv->tv_sec, &tim);
+	ESP_LOGI("time_update", "sec: %i", tim.tm_sec);
+	ESP_LOGI("time_update", "min: %i", tim.tm_min);
+	ESP_LOGI("time_update", "hour: %i", tim.tm_hour);
+	ds1302_set_time(&device, &tim, 0);
+}
+
 void time_update(void *) {
 	ESP_ERROR_CHECK( nvs_flash_init() );
 	ESP_ERROR_CHECK( esp_netif_init() );
 	ESP_ERROR_CHECK( esp_event_loop_create_default() );
 	ESP_ERROR_CHECK( example_connect() );
 
-	esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
-	esp_sntp_setservername(0, "pool.ntp.org");
-	esp_sntp_set_sync_interval(60*60*1000);
 	ESP_LOGI("time_update", "running SNTP init");
-	esp_sntp_init();
-	struct timeval tv;
-	ESP_LOGI("time_update", "running time sync");
-	esp_sntp_sync_time(&tv);
-	while (1) { vTaskDelay(pdMS_TO_TICKS(10000)); };
+	esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+	config.sync_cb = time_sync_callback;
+	esp_netif_sntp_init(&config);
+
+	//example_disconnect();
+	while(1)
+		vTaskDelay(pdMS_TO_TICKS(1000*60*60));
 }
 
 #define DS_CLK 19
 #define DS_IO 18
 #define DS_RST 5
 
+const uint16_t ussr_anthem_16th[416] = {
+	392, 392, 392, 392,
+	523, 523, 523, 523, 523, 523, 523, 523, 392, 392, 392, 440, 494, 494, 494, 494,
+	330, 330, 330, 330, 330, 330, 330, 330, 440, 440, 440, 440, 440, 440, 440, 440,
+	392, 392, 392, 349, 392, 392, 392, 392, 262, 262, 262, 262, 262, 262, 262, 262,
+	294, 294, 294, 294, 294, 294, 294, 294, 294, 294, 294, 330, 349, 349, 349, 349,
+	349, 349, 349, 392, 440, 440, 440, 440, 494, 494, 523, 523, 587, 587, 587, 587,
+	587, 587, 587, 587, 587, 587, 587, 587, 392, 392, 392, 392, 659, 659, 659, 659,
+	659, 659, 659, 659, 587, 587, 587, 523, 587, 587, 587, 587, 494, 494, 494, 494,
+	392, 392, 392, 392, 392, 392, 392, 392, 392, 392, 392, 392, 523, 523, 523, 523,
+	523, 523, 523, 523, 494, 494, 494, 440, 494, 494, 494, 494, 330, 330, 330, 330,
+	330, 330, 330, 330, 330, 330, 330, 330, 440, 440, 440, 440, 392, 392, 392, 392,
+	392, 392, 392, 392, 349, 349, 349, 330, 349, 349, 349, 349, 294, 294, 294, 294,
+	494, 494, 494, 494, 494, 494, 440, 440, 392, 392, 392, 392, 440, 440, 440, 440,
+	494, 494, 494, 494, 494, 494, 494, 494, 392, 392, 392, 392, 392, 392, 392, 392,
+	523, 523, 523, 523, 523, 523, 494, 494, 440, 440, 440, 440, 494, 494, 494, 494,
+	523, 523, 523, 523, 523, 523, 523, 523, 523, 523, 523, 523, 587, 587, 587, 587,
+	659, 659, 659, 659, 659, 659, 587, 587, 523, 523, 523, 523, 587, 587, 587, 587,
+	659, 659, 659, 659, 659, 659, 659, 659, 523, 523, 523, 523, 587, 587, 587, 587,
+	659, 659, 659, 659, 659, 659, 587, 587, 523, 523, 523, 523, 494, 494, 494, 494,
+	523, 523, 523, 523, 523, 523, 523, 523, 440, 440, 440, 440, 494, 494, 494, 494,
+	523, 523, 523, 523, 523, 523, 494, 494, 440, 440, 440, 440, 494, 494, 494, 494,
+	523, 523, 523, 523, 523, 523, 523, 523, 440, 440, 440, 440, 440, 440, 440, 440,
+	587, 587, 587, 587, 587, 587, 523, 523, 494, 494, 494, 494, 440, 440, 440, 440,
+	392, 392, 392, 392, 392, 392, 392, 392, 262, 262, 262, 262, 523, 523, 523, 523,
+	523, 523, 523, 523, 523, 523, 523, 523, 523, 523, 523, 523,   0,   0,   0,   0,
+	  0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+	  0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0
+};
+
+
+
 void app_main(void)
 {
-	//ds1302_t device;
-	//ds1302_init(&device, DS_CLK, DS_IO, DS_RST);
-	////while (1) {
-	////	gpio_set_level(DS_RST, 0);
-	////	gpio_set_level(DS_RST, 1);
-	////}
-	//ds1302_set_seconds(&device, 0);
-	//while (1) {
-	//	ESP_LOGI("main", "Seconds: %i", ds1302_get_seconds(&device));
-	//	vTaskDelay(pdMS_TO_TICKS(1000));
-	//}
+	ds1302_init(&device, DS_CLK, DS_IO, DS_RST);
+	ds1302_write_byte(&device, 0, REGION_CLOCK, REG_CONTROL);
     setenv("TZ", "MSK-3", 1);
 	tzset();
-	struct tm ts = {
-		.tm_hour = 18,
-		.tm_min = 30,
-		.tm_year = 2026 - 1900,
-		.tm_mon = 11 - 1,
-		.tm_mday = 20,
-	};
+	struct tm ts = {};
+	ds1302_get_time(&device, &ts);
 	struct timeval tv = { mktime(&ts), 0 };
 	settimeofday(&tv, NULL);
 	display_mutex = xSemaphoreCreateMutex();
@@ -93,14 +124,13 @@ void app_main(void)
 		ESP_LOGE("main", "Failed to create mutex");
 		return;
 	}
-	display = display_init((display_pinout_t){ .latch = 14, .clock = 12, .data = 27, .pwm = 13 });
 
-	display_panel_set_mnemonic(&display.panel, 1, DISPLAY_PANEL_MNEMONIC_UDOT | DISPLAY_PANEL_MNEMONIC_LDOT);
+	display = display_init((display_pinout_t){ .latch = 14, .clock = 12, .data = 27, .pwm = 13 });
 
 	ESP_LOGI("main", "clock_process run");
 	xTaskCreate(clock_process, "clock_process", 4096, NULL, 6, NULL);
 	ESP_LOGI("main", "time_update_run");
 	xTaskCreate(time_update, "time_update", 4096, NULL, 7, NULL);
 	ESP_LOGI("main", "display_process run");
-	xTaskCreate(display_process, "display_process", 4096, NULL, 5, NULL);
+	xTaskCreatePinnedToCore(display_process, "display_process", 4096, NULL, 5, NULL, 1);
 }

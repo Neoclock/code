@@ -22,6 +22,9 @@ SemaphoreHandle_t alarm_mutex;
 int alarm_now = 0;
 int alarm_min = -1;
 int alarm_hour = -1;
+bool alarm_stopped = false;
+bool clock_mode = 0;
+bool last_clock_mode = 0;
 
 #define DS_CLK 19
 #define DS_IO 18
@@ -44,6 +47,15 @@ void display_process(void *) {
 		xSemaphoreGive(display_mutex);
 		//vTaskDelay(pdMS_TO_TICKS(500));
 	}
+}
+
+void time_sync_callback(struct timeval *tv) {
+	struct tm tim;
+	localtime_r(&tv->tv_sec, &tim);
+	ESP_LOGI("time_update", "sec: %i", tim.tm_sec);
+	ESP_LOGI("time_update", "min: %i", tim.tm_min);
+	ESP_LOGI("time_update", "hour: %i", tim.tm_hour);
+	ds1302_set_time(&device, &tim, 0);
 }
 
 void display_time(struct tm *ts) {
@@ -87,17 +99,18 @@ bool is_button_pressed(int button) {
 	}
 }
 
-void save_alarm_settings() {
+void save_clock_settings() {
 	uint8_t ds1302_ram[31] = {
 		DS1302_SETTINGS_MAGIC1,
 		DS1302_SETTINGS_MAGIC2,
 		(alarm_hour >= 0) ? alarm_hour : 0xff,
 		(alarm_min  >= 0) ? alarm_min  : 0xff,
+		clock_mode
 	};
 	ds1302_write_burst(&device, ds1302_ram, REGION_RAM);
 }
 
-void load_alarm_alarm_settings() {
+void load_clock_settings() {
 	uint8_t ds1302_ram[31] = {};
 	ds1302_read_burst(&device, ds1302_ram, REGION_RAM);
 	if (ds1302_ram[0] == DS1302_SETTINGS_MAGIC1 && 
@@ -106,27 +119,253 @@ void load_alarm_alarm_settings() {
 		else alarm_hour = -1;
 		if (ds1302_ram[3] < 60) alarm_min = ds1302_ram[3];
 		else alarm_min = -1;
+		if (ds1302_ram[4]) clock_mode = 1;
+		else clock_mode = 0;
 	} else {
 		alarm_hour = -1;
 		alarm_min = -1;
+		clock_mode = 0;
 		ESP_LOGI("alarm_settings", "Bad magics in ram, probably reset");
 	}
 }
 
+int process_alarm_settings() {
+	static int alarm_state = 2;
+	if (alarm_state == 2) {
+		if (alarm_hour >= 0) alarm_state = 1;
+		else alarm_state = 0;
+	}
+	static bool blink_state = false;
+	int settings_mode = 1;
+	static enum {
+		ALRM_HOURS,
+		ALRM_MINUTES,
+		ALRM_ALARM
+	} setting_pos = ALRM_HOURS;
+	display_panel_text_t panel_text;
+	display_tube_text_t tube_text;
+	snprintf(panel_text, 5, "%02i%02i", alarm_hour, alarm_min);
+	snprintf(tube_text, 17, "  ALAr  ");
+	bool alarm_display = alarm_state;
+	switch(setting_pos) {
+		case ALRM_HOURS: {
+			if (blink_state) {
+				panel_text[0] = ' ';
+				panel_text[1] = ' ';
+			}
+			if (is_button_pressed(BUTTON_YELLOW_PIN)) alarm_hour -= 1;
+			if (is_button_pressed(BUTTON_BLACK_PIN)) alarm_hour += 1;
+			if (alarm_hour < 0) alarm_hour = 23;
+			else if (alarm_hour > 23) alarm_hour = 0;
+			if (is_button_pressed(BUTTON_RED_PIN)) setting_pos = ALRM_MINUTES;
+		}
+		break;
+		case ALRM_MINUTES: {
+			if (blink_state) {
+				panel_text[2] = ' ';
+				panel_text[3] = ' ';
+			}
+			if (is_button_pressed(BUTTON_YELLOW_PIN)) alarm_min -= 1;
+			if (is_button_pressed(BUTTON_BLACK_PIN)) alarm_min += 1;
+			if (alarm_min < 0) alarm_min = 59;
+			else if (alarm_min > 59) alarm_min = 0;
+			if (is_button_pressed(BUTTON_RED_PIN)) setting_pos = ALRM_ALARM;
+		}
+		break;
+		case ALRM_ALARM: {
+			if (blink_state) {
+				alarm_display = false;
+			} else {
+				alarm_display = true;
+			}
+			if (is_button_pressed(BUTTON_YELLOW_PIN)) alarm_state = !alarm_state;
+			if (is_button_pressed(BUTTON_BLACK_PIN)) alarm_state = !alarm_state;
+			if (!alarm_state) alarm_display = false;
+			if (is_button_pressed(BUTTON_RED_PIN)) {
+				settings_mode = 0;
+				setting_pos = ALRM_HOURS;
+				alarm_stopped = false;
+				if (!alarm_state) {
+					alarm_hour = -1;
+					alarm_min = -1;
+				}
+				save_clock_settings();
+			}
+		}
+		break;
+		default:
+		assert(0);
+	}
+	xSemaphoreTake(display_mutex, portMAX_DELAY);
+	display_panel_set_mnemonic(&display.panel, alarm_display,
+			DISPLAY_PANEL_MNEMONIC_CLOCK);
+	display_tube_set_mnemonic(&display.tube, settings_mode,
+			DISPLAY_TUBE_MNEMONIC_CIRCLE);
+	display_panel_set_text(&display.panel, panel_text);
+	display_tube_set_text(&display.tube, tube_text);
+	xSemaphoreGive(display_mutex);
+	blink_state = !blink_state;
+	return settings_mode;
+}
+
+void fix_day(struct tm *ts) {
+	int month_sizes[12] = {
+		31, (ts->tm_year%4 == 0) ? 29 : 28, 31, 30,
+		31, 30, 31, 31,
+		30, 31, 30, 31
+	};
+	if (ts->tm_mday > month_sizes[ts->tm_mon]) {
+		ts->tm_mday = 1;
+	} else if (ts->tm_mday < 1) {
+		ts->tm_mday = month_sizes[ts->tm_mon];
+	}
+}
+
+int process_clock_settings() {
+	static bool blink_state = false;
+	static int mode_state = 2;
+	int settings_mode = 2;
+	static enum {
+		CLOCK_MODE,
+		CLOCK_HOURS,
+		CLOCK_MINUTES,
+		CLOCK_YEAR,
+		CLOCK_MONTH,
+		CLOCK_DAY
+	} setting_pos = CLOCK_MODE;
+	static struct tm clk_conf = {};
+	display_panel_text_t panel_text;
+	display_tube_text_t tube_text;
+	snprintf(panel_text, 5, "%02i%02i", clk_conf.tm_hour, clk_conf.tm_min);
+	snprintf(tube_text, 17, "%02i.%02i.%04i", 
+			clk_conf.tm_mday, clk_conf.tm_mon+1, clk_conf.tm_year+1900);
+	switch(setting_pos) {
+		case CLOCK_MODE: {
+			if (mode_state == 2) mode_state = clock_mode;
+			if (mode_state == 0) {
+				strncpy(panel_text, "AUtO", 5);
+			} else {
+				strncpy(panel_text, "CUSt", 5);
+			}
+			strncpy(tube_text, "  CLOC  ", 9);
+			if (is_button_pressed(BUTTON_YELLOW_PIN)) mode_state = !mode_state;
+			if (is_button_pressed(BUTTON_BLACK_PIN)) mode_state = !mode_state;
+			if (is_button_pressed(BUTTON_RED_PIN)) {
+				if (mode_state == 0) {
+					clock_mode = 0;
+					settings_mode = 0;
+				} else {
+					clock_mode = 1;
+					setting_pos = CLOCK_HOURS;
+					time_t t;
+					time(&t);
+					localtime_r(&t, &clk_conf);
+				}
+			}
+		}
+		break;
+		case CLOCK_HOURS: {
+			if (blink_state) {
+				panel_text[0] = ' ';
+				panel_text[1] = ' ';
+			}
+			if (is_button_pressed(BUTTON_YELLOW_PIN)) clk_conf.tm_hour -= 1;
+			if (is_button_pressed(BUTTON_BLACK_PIN)) clk_conf.tm_hour += 1;
+			if (clk_conf.tm_hour < 0) clk_conf.tm_hour = 23;
+			else if (clk_conf.tm_hour > 23) clk_conf.tm_hour = 0;
+			if (is_button_pressed(BUTTON_RED_PIN)) setting_pos = CLOCK_MINUTES;
+		}
+		break;
+		case CLOCK_MINUTES: {
+			if (blink_state) {
+				panel_text[2] = ' ';
+				panel_text[3] = ' ';
+			}
+			if (is_button_pressed(BUTTON_YELLOW_PIN)) clk_conf.tm_min -= 1;
+			if (is_button_pressed(BUTTON_BLACK_PIN)) clk_conf.tm_min += 1;
+			if (clk_conf.tm_min < 0) clk_conf.tm_min = 23;
+			else if (clk_conf.tm_min > 59) clk_conf.tm_min = 0;
+			if (is_button_pressed(BUTTON_RED_PIN)) setting_pos = CLOCK_YEAR;
+		}
+		break;
+		case CLOCK_YEAR: {
+			if (blink_state) {
+				tube_text[6] = ' ';
+				tube_text[7] = ' ';
+				tube_text[8] = ' ';
+				tube_text[9] = ' ';
+			}
+			if (is_button_pressed(BUTTON_YELLOW_PIN)) clk_conf.tm_year -= 1;
+			if (is_button_pressed(BUTTON_BLACK_PIN)) clk_conf.tm_year += 1;
+			if (clk_conf.tm_year < 100) clk_conf.tm_year = 199;
+			else if (clk_conf.tm_year > 199) clk_conf.tm_year = 100;
+			if (is_button_pressed(BUTTON_RED_PIN)) setting_pos = CLOCK_MONTH;
+		}
+		break;
+		case CLOCK_MONTH: {
+			if (blink_state) {
+				tube_text[3] = ' ';
+				tube_text[4] = ' ';
+			}
+			if (is_button_pressed(BUTTON_YELLOW_PIN)) clk_conf.tm_mon -= 1;
+			if (is_button_pressed(BUTTON_BLACK_PIN)) clk_conf.tm_mon += 1;
+			if (clk_conf.tm_mon < 0) clk_conf.tm_mon = 11;
+			else if (clk_conf.tm_mon > 11) clk_conf.tm_mon = 0;
+			if (is_button_pressed(BUTTON_RED_PIN)) setting_pos = CLOCK_DAY;
+		}
+		break;
+		case CLOCK_DAY: {
+			if (blink_state) {
+				tube_text[0] = ' ';
+				tube_text[1] = ' ';
+			}
+			if (is_button_pressed(BUTTON_YELLOW_PIN)) clk_conf.tm_mday -= 1;
+			if (is_button_pressed(BUTTON_BLACK_PIN)) clk_conf.tm_mday += 1;
+			fix_day(&clk_conf);
+			if (is_button_pressed(BUTTON_RED_PIN)) {
+				setting_pos = CLOCK_MODE;
+				settings_mode = 0;
+				struct timeval tv = { mktime(&clk_conf), 0 };
+				settimeofday(&tv, NULL);
+				ds1302_set_time(&device, &clk_conf, 0);
+				save_clock_settings();
+			}
+		}
+		break;
+		default:
+		assert(0);
+	}
+	xSemaphoreTake(display_mutex, portMAX_DELAY);
+	display_tube_set_mnemonic(&display.tube, settings_mode,
+			DISPLAY_TUBE_MNEMONIC_CIRCLE);
+	display_panel_set_text(&display.panel, panel_text);
+	display_tube_set_text(&display.tube, tube_text);
+	xSemaphoreGive(display_mutex);
+	blink_state = !blink_state;
+	return settings_mode;
+}
+
+void change_clock_mode() {
+	if (clock_mode == 0) {
+		last_clock_mode = 0;
+		ESP_LOGI("time_update", "running SNTP init");
+		esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+		config.sync_cb = time_sync_callback;
+		esp_netif_sntp_init(&config);
+	} else {
+		ESP_LOGI("time_update", "running SNTP deinit");
+		esp_netif_sntp_deinit();
+		last_clock_mode = 1;
+	}
+}
+
 void clock_process(void *) {
-	bool settings_mode = false;
-	bool alarm_stopped = false;
-	bool alarm_state = alarm_hour >= 0;
-	bool blink_state = false;
-	enum {
-		SETTINGS_HOURS,
-		SETTINGS_MINUTES,
-		SETTINGS_ALARM
-	} setting_pos;
+	int settings_mode = 0;
 	while (1) {
+		if (last_clock_mode != clock_mode) change_clock_mode();
 		time_t current_time = time(NULL);
 		struct tm *ts = localtime(&current_time);
-		if (!settings_mode) {
+		if (settings_mode == 0) {
 			display_time(ts);
 
 			if (xSemaphoreTake(alarm_mutex, portMAX_DELAY) != pdTRUE) continue;
@@ -153,86 +392,22 @@ void clock_process(void *) {
 
 			if (is_button_pressed(BUTTON_BLACK_PIN)) {
 				ESP_LOGI("clock_process", "settings_mode enabled");
-				settings_mode = true;
-				setting_pos = SETTINGS_HOURS;
+				settings_mode = 1;
 				if (alarm_hour < 0) alarm_hour = 0;
 				if (alarm_min < 0) alarm_min = 0;
+			} else if (is_button_pressed(BUTTON_YELLOW_PIN)) {
+				settings_mode = 2;
+			} else {
+				vTaskDelay(pdMS_TO_TICKS(1000));
 			}
-			vTaskDelay(pdMS_TO_TICKS(1000));
+		} else if (settings_mode == 1) {
+			settings_mode = process_alarm_settings();
+			vTaskDelay(pdMS_TO_TICKS(100));
 		} else {
-			display_panel_text_t panel_text;
-			display_tube_text_t tube_text;
-			snprintf(panel_text, 5, "%02i%02i", alarm_hour, alarm_min);
-			snprintf(tube_text, 17, "%02i.%02i.%04i", 
-			ts->tm_mday, ts->tm_mon+1, ts->tm_year+1900);
-			bool alarm_display = alarm_state;
-			switch(setting_pos) {
-				case SETTINGS_HOURS: {
-					if (blink_state) {
-						panel_text[0] = ' ';
-						panel_text[1] = ' ';
-					}
-					if (is_button_pressed(BUTTON_YELLOW_PIN)) alarm_hour -= 1;
-					if (is_button_pressed(BUTTON_BLACK_PIN)) alarm_hour += 1;
-					if (alarm_hour < 0) alarm_hour = 23;
-					else if (alarm_hour > 23) alarm_hour = 0;
-					if (is_button_pressed(BUTTON_RED_PIN)) setting_pos = SETTINGS_MINUTES;
-				}
-				break;
-				case SETTINGS_MINUTES: {
-					if (blink_state) {
-						panel_text[2] = ' ';
-						panel_text[3] = ' ';
-					}
-					if (is_button_pressed(BUTTON_YELLOW_PIN)) alarm_min -= 1;
-					if (is_button_pressed(BUTTON_BLACK_PIN)) alarm_min += 1;
-					if (alarm_min < 0) alarm_min = 59;
-					else if (alarm_min > 59) alarm_min = 0;
-					if (is_button_pressed(BUTTON_RED_PIN)) setting_pos = SETTINGS_ALARM;
-				}
-				break;
-				case SETTINGS_ALARM: {
-					if (blink_state) {
-						alarm_display = false;
-					} else {
-						alarm_display = true;
-					}
-					if (is_button_pressed(BUTTON_YELLOW_PIN)) alarm_state = !alarm_state;
-					if (is_button_pressed(BUTTON_BLACK_PIN)) alarm_state = !alarm_state;
-					if (!alarm_state) alarm_display = false;
-					if (is_button_pressed(BUTTON_RED_PIN)) {
-						settings_mode = false;
-						alarm_stopped = false;
-						if (!alarm_state) {
-							alarm_hour = -1;
-							alarm_min = -1;
-						}
-						save_alarm_settings();
-					}
-				}
-				break;
-			}
-			xSemaphoreTake(display_mutex, portMAX_DELAY);
-			display_panel_set_mnemonic(&display.panel, alarm_display,
-					DISPLAY_PANEL_MNEMONIC_CLOCK);
-			display_tube_set_mnemonic(&display.tube, settings_mode,
-					DISPLAY_TUBE_MNEMONIC_CIRCLE);
-			display_panel_set_text(&display.panel, panel_text);
-			display_tube_set_text(&display.tube, tube_text);
-			xSemaphoreGive(display_mutex);
-			blink_state = !blink_state;
+			settings_mode = process_clock_settings();
 			vTaskDelay(pdMS_TO_TICKS(100));
 		}
 	}
-}
-
-void time_sync_callback(struct timeval *tv) {
-	struct tm tim;
-	localtime_r(&tv->tv_sec, &tim);
-	ESP_LOGI("time_update", "sec: %i", tim.tm_sec);
-	ESP_LOGI("time_update", "min: %i", tim.tm_min);
-	ESP_LOGI("time_update", "hour: %i", tim.tm_hour);
-	ds1302_set_time(&device, &tim, 0);
 }
 
 void time_update(void *) {
@@ -241,10 +416,12 @@ void time_update(void *) {
 	ESP_ERROR_CHECK( esp_event_loop_create_default() );
 	ESP_ERROR_CHECK( example_connect() );
 
-	ESP_LOGI("time_update", "running SNTP init");
-	esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
-	config.sync_cb = time_sync_callback;
-	esp_netif_sntp_init(&config);
+	if (clock_mode == 0) {
+		ESP_LOGI("time_update", "running SNTP init");
+		esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+		config.sync_cb = time_sync_callback;
+		esp_netif_sntp_init(&config);
+	}
 
 	//example_disconnect();
 	while(1)
@@ -347,7 +524,7 @@ void app_main(void) {
 
 	ds1302_init(&device, DS_CLK, DS_IO, DS_RST);
 	ds1302_write_byte(&device, 0, REGION_CLOCK, REG_CONTROL);
-	load_alarm_alarm_settings();
+	load_clock_settings();
     setenv("TZ", "MSK-3", 1);
 	tzset();
 	struct tm ts = {};

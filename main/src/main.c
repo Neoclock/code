@@ -6,13 +6,16 @@
 #include "esp_log.h"
 #include <time.h>
 #include <sys/time.h>
-#include "protocol_examples_common.h"
 #include "nvs_flash.h"
 #include "esp_netif_sntp.h"
 #include "esp_sntp.h"
 #include "ds1302.h"
 #include "driver/ledc.h"
 #include "driver/gpio.h"
+#include "wifi.h"
+#include "esp_netif.h"
+#include "esp_wifi.h"
+#include "protocol_examples_common.h"
 
 display_t display = {};
 ds1302_t device = {};
@@ -26,6 +29,9 @@ bool alarm_stopped = false;
 bool clock_mode = 0;
 bool last_clock_mode = 0;
 
+const char *default_ssid = CONFIG_EXAMPLE_WIFI_SSID;
+const char *default_password = CONFIG_EXAMPLE_WIFI_PASSWORD;
+
 #define DS_CLK 19
 #define DS_IO 18
 #define DS_RST 5
@@ -38,6 +44,13 @@ bool last_clock_mode = 0;
 
 #define DS1302_SETTINGS_MAGIC1 0xDE
 #define DS1302_SETTINGS_MAGIC2 0xAD
+
+typedef enum {
+	MODE_NORMAL,
+	MODE_ALARM,
+	MODE_TIME,
+	MODE_WIFI
+} clk_mode_t;
 
 void display_process(void *) {
 	while(1)
@@ -129,14 +142,14 @@ void load_clock_settings() {
 	}
 }
 
-int process_alarm_settings() {
+clk_mode_t process_alarm_settings() {
 	static int alarm_state = 2;
 	if (alarm_state == 2) {
 		if (alarm_hour >= 0) alarm_state = 1;
 		else alarm_state = 0;
 	}
 	static bool blink_state = false;
-	int settings_mode = 1;
+	int settings_mode = MODE_ALARM;
 	static enum {
 		ALRM_HOURS,
 		ALRM_MINUTES,
@@ -182,7 +195,7 @@ int process_alarm_settings() {
 			if (is_button_pressed(BUTTON_BLACK_PIN)) alarm_state = !alarm_state;
 			if (!alarm_state) alarm_display = false;
 			if (is_button_pressed(BUTTON_RED_PIN)) {
-				settings_mode = 0;
+				settings_mode = MODE_NORMAL;
 				setting_pos = ALRM_HOURS;
 				alarm_stopped = false;
 				if (!alarm_state) {
@@ -221,10 +234,10 @@ void fix_day(struct tm *ts) {
 	}
 }
 
-int process_clock_settings() {
+clk_mode_t process_clock_settings() {
 	static bool blink_state = false;
 	static int mode_state = 2;
-	int settings_mode = 2;
+	int settings_mode = MODE_TIME;
 	static enum {
 		CLOCK_MODE,
 		CLOCK_HOURS,
@@ -253,7 +266,7 @@ int process_clock_settings() {
 			if (is_button_pressed(BUTTON_RED_PIN)) {
 				if (mode_state == 0) {
 					clock_mode = 0;
-					settings_mode = 0;
+					settings_mode = MODE_NORMAL;
 				} else {
 					clock_mode = 1;
 					setting_pos = CLOCK_HOURS;
@@ -324,7 +337,7 @@ int process_clock_settings() {
 			fix_day(&clk_conf);
 			if (is_button_pressed(BUTTON_RED_PIN)) {
 				setting_pos = CLOCK_MODE;
-				settings_mode = 0;
+				settings_mode = MODE_NORMAL;
 				struct timeval tv = { mktime(&clk_conf), 0 };
 				settimeofday(&tv, NULL);
 				ds1302_set_time(&device, &clk_conf, 0);
@@ -345,6 +358,91 @@ int process_clock_settings() {
 	return settings_mode;
 }
 
+clk_mode_t process_wifi_settings() {
+	static wifi_config_t wifi_config = {
+		.sta = {
+			.ssid = "",
+			.password = "",
+			.scan_method = EXAMPLE_WIFI_SCAN_METHOD,
+			.sort_method = EXAMPLE_WIFI_CONNECT_AP_SORT_METHOD,
+			.threshold.rssi = CONFIG_EXAMPLE_WIFI_SCAN_RSSI_THRESHOLD,
+			.threshold.authmode = EXAMPLE_WIFI_SCAN_AUTH_MODE_THRESHOLD,
+		},
+	};
+	clk_mode_t settings_mode = MODE_WIFI;
+	static enum {
+		WIFI_SSID,
+		WIFI_PWD
+	} settings_pos = WIFI_SSID;
+	static size_t ssid_size = 0;
+	static size_t password_size = 0;
+	static uint8_t symbol = 0;
+
+	if (ssid_size >= sizeof(wifi_config.sta.ssid) ||
+	    password_size >= sizeof(wifi_config.sta.password)) {
+		ESP_LOGE("process_wifi_settings", "Too long wifi credentials");
+		wifi_config.sta.ssid[0] = '\0';
+		wifi_config.sta.password[0] = '\0';
+		ssid_size = 0;
+		password_size = 0;
+		return MODE_NORMAL;
+	}
+
+	display_panel_text_t panel_text;
+	display_tube_text_t tube_text;
+	if (is_button_pressed(BUTTON_YELLOW_PIN)) symbol -= 1;
+	if (is_button_pressed(BUTTON_BLACK_PIN)) symbol += 1;
+	if (settings_pos == WIFI_SSID) {
+		strncpy(panel_text, "SSID", sizeof(panel_text));
+		if (symbol) {
+			snprintf(tube_text, sizeof(tube_text), "%03i %c %02u",
+					symbol, symbol, ssid_size);
+		} else {
+			snprintf(tube_text, sizeof(tube_text), "nULL  %02u",
+					ssid_size);
+		}
+		if (is_button_pressed(BUTTON_RED_PIN)) {
+			wifi_config.sta.ssid[ssid_size++] = symbol;
+			if (!symbol) settings_pos = WIFI_PWD;
+		}
+	} else if (settings_pos == WIFI_PWD) {
+		strncpy(panel_text, "PASS", sizeof(panel_text));
+		if (symbol) {
+			snprintf(tube_text, sizeof(tube_text), "%03i %c %02u",
+					symbol, symbol, password_size);
+		} else {
+			snprintf(tube_text, sizeof(tube_text), "nULL  %02u",
+					password_size);
+		}
+		if (is_button_pressed(BUTTON_RED_PIN)) {
+			wifi_config.sta.password[password_size++] = symbol;
+			if (!symbol) {
+				settings_pos = WIFI_SSID;
+				settings_mode = MODE_NORMAL;
+				wifi_sta_do_disconnect();
+				ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+				wifi_sta_do_connect(false);
+				ssid_size = 0;
+				password_size = 0;
+				wifi_config.sta.ssid[0] = '\0';
+				wifi_config.sta.password[0] = '\0';
+			}
+		}
+	} else {
+		assert(0);
+	}
+	xSemaphoreTake(display_mutex, portMAX_DELAY);
+	display_tube_set_mnemonic(&display.tube, settings_mode,
+			DISPLAY_TUBE_MNEMONIC_CIRCLE);
+	display_panel_set_mnemonic(&display.panel, 0,
+			DISPLAY_PANEL_MNEMONIC_UDOT | DISPLAY_PANEL_MNEMONIC_LDOT |
+			DISPLAY_PANEL_MNEMONIC_CLOCK | DISPLAY_PANEL_MNEMONIC_BELL);
+	display_panel_set_text(&display.panel, panel_text);
+	display_tube_set_text(&display.tube, tube_text);
+	xSemaphoreGive(display_mutex);
+	return settings_mode;
+}
+
 void change_clock_mode() {
 	if (clock_mode == 0) {
 		last_clock_mode = 0;
@@ -360,12 +458,12 @@ void change_clock_mode() {
 }
 
 void clock_process(void *) {
-	int settings_mode = 0;
+	clk_mode_t settings_mode = MODE_NORMAL;
 	while (1) {
 		if (last_clock_mode != clock_mode) change_clock_mode();
 		time_t current_time = time(NULL);
 		struct tm *ts = localtime(&current_time);
-		if (settings_mode == 0) {
+		if (settings_mode == MODE_NORMAL) {
 			display_time(ts);
 
 			if (xSemaphoreTake(alarm_mutex, portMAX_DELAY) != pdTRUE) continue;
@@ -387,25 +485,36 @@ void clock_process(void *) {
 				display_panel_set_text(&display.panel, "CCCP");
 				display_tube_set_text(&display.tube, " GOIDA  \0\0\0\0\0\0\0\0");
 				xSemaphoreGive(display_mutex);
+				xSemaphoreGive(alarm_mutex);
+				continue;
 			}
 			xSemaphoreGive(alarm_mutex);
 
 			if (is_button_pressed(BUTTON_BLACK_PIN)) {
 				ESP_LOGI("clock_process", "settings_mode enabled");
-				settings_mode = 1;
+				settings_mode = MODE_ALARM;
 				if (alarm_hour < 0) alarm_hour = 0;
 				if (alarm_min < 0) alarm_min = 0;
 			} else if (is_button_pressed(BUTTON_YELLOW_PIN)) {
-				settings_mode = 2;
+				if (gpio_get_level(BUTTON_BLACK_PIN)) {
+					settings_mode = MODE_WIFI;
+				} else {
+					settings_mode = MODE_TIME;
+				}
 			} else {
 				vTaskDelay(pdMS_TO_TICKS(1000));
 			}
-		} else if (settings_mode == 1) {
+		} else if (settings_mode == MODE_ALARM) {
 			settings_mode = process_alarm_settings();
 			vTaskDelay(pdMS_TO_TICKS(100));
-		} else {
+		} else if (settings_mode == MODE_TIME) {
 			settings_mode = process_clock_settings();
 			vTaskDelay(pdMS_TO_TICKS(100));
+		} else if (settings_mode == MODE_WIFI) {
+			settings_mode = process_wifi_settings();
+			vTaskDelay(pdMS_TO_TICKS(100));
+		} else {
+			assert(0);
 		}
 	}
 }
@@ -414,7 +523,7 @@ void time_update(void *) {
 	ESP_ERROR_CHECK( nvs_flash_init() );
 	ESP_ERROR_CHECK( esp_netif_init() );
 	ESP_ERROR_CHECK( esp_event_loop_create_default() );
-	ESP_ERROR_CHECK( example_connect() );
+	ESP_ERROR_CHECK( wifi_connect(default_ssid, default_password) );
 
 	if (clock_mode == 0) {
 		ESP_LOGI("time_update", "running SNTP init");

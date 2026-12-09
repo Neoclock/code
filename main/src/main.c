@@ -15,6 +15,7 @@
 #include "wifi.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#include "esp_timer.h"
 #include "protocol_examples_common.h"
 
 display_t display = {};
@@ -49,7 +50,8 @@ typedef enum {
 	MODE_NORMAL,
 	MODE_ALARM,
 	MODE_TIME,
-	MODE_WIFI
+	MODE_WIFI,
+	MODE_SECS
 } clk_mode_t;
 
 void display_process(void *) {
@@ -443,6 +445,70 @@ clk_mode_t process_wifi_settings() {
 	return settings_mode;
 }
 
+int64_t time_begin = 0;
+int64_t time_end = 0;
+bool interrupt_flag = false;
+
+void button_handler(void *) {
+	interrupt_flag = true;
+	time_end = esp_timer_get_time();
+	gpio_intr_disable(BUTTON_RED_PIN);
+}
+
+clk_mode_t process_seconds() {
+	clk_mode_t settings_mode = MODE_SECS;
+	display_panel_text_t panel_text = "SECS";
+	display_tube_text_t tube_text;
+	static enum {
+		SECONDS_START,
+		SECONDS_RUN,
+		SECONDS_STOP
+	} settings_pos;
+	if (settings_pos == SECONDS_START) {
+		strcpy(tube_text, "00.00.0000");
+		if (gpio_get_level(BUTTON_BLACK_PIN)) {
+			settings_pos = SECONDS_RUN;
+			time_begin = esp_timer_get_time();
+			interrupt_flag = false;
+			gpio_set_intr_type(BUTTON_RED_PIN, GPIO_INTR_POSEDGE);
+			gpio_intr_enable(BUTTON_RED_PIN);
+		}
+	} else if (settings_pos == SECONDS_RUN) {
+		int64_t dt = esp_timer_get_time() - time_begin;
+		snprintf(tube_text, sizeof(tube_text), "%02lli.%02lli.%04lli\n",
+				(dt/60000000)%100, (dt/1000000)%60, (dt%1000000)/100);
+		if (interrupt_flag) {
+			settings_pos = SECONDS_STOP;
+		}
+	} else if (settings_pos == SECONDS_STOP) {
+		int64_t dt = time_end - time_begin;
+		snprintf(tube_text, sizeof(tube_text), "%02lli.%02lli.%04lli\n",
+				(dt/60000000)%100, (dt/1000000)%60, (dt%1000000)/100);
+		if (gpio_get_level(BUTTON_BLACK_PIN)) {
+			interrupt_flag = false;
+			settings_pos = SECONDS_RUN;
+			time_begin = esp_timer_get_time() - dt;
+			gpio_set_intr_type(BUTTON_RED_PIN, GPIO_INTR_POSEDGE);
+			gpio_intr_enable(BUTTON_RED_PIN);
+		}
+		if (is_button_pressed(BUTTON_YELLOW_PIN)) {
+			settings_pos = SECONDS_START;
+			settings_mode = MODE_NORMAL;
+		}
+	} else {
+		assert(0);
+	}
+	xSemaphoreTake(display_mutex, portMAX_DELAY);
+	display_tube_set_mnemonic(&display.tube, settings_pos == SECONDS_RUN,
+			DISPLAY_TUBE_MNEMONIC_CIRCLE);
+	display_panel_set_mnemonic(&display.panel, 0,
+			DISPLAY_PANEL_MNEMONIC_UDOT | DISPLAY_PANEL_MNEMONIC_LDOT);
+	display_panel_set_text(&display.panel, panel_text);
+	display_tube_set_text(&display.tube, tube_text);
+	xSemaphoreGive(display_mutex);
+	return settings_mode;
+}
+
 void change_clock_mode() {
 	if (clock_mode == 0) {
 		last_clock_mode = 0;
@@ -499,9 +565,12 @@ void clock_process(void *) {
 				if (gpio_get_level(BUTTON_BLACK_PIN)) {
 					settings_mode = MODE_WIFI;
 				} else {
-					settings_mode = MODE_TIME;
+					settings_mode = MODE_SECS;
 				}
+			} else if (is_button_pressed(BUTTON_RED_PIN)) {
+				if (gpio_get_level(BUTTON_BLACK_PIN)) settings_mode = MODE_TIME;
 			} else {
+				ESP_LOGI("clock_process", "red button: %i", gpio_get_level(BUTTON_RED_PIN));
 				vTaskDelay(pdMS_TO_TICKS(1000));
 			}
 		} else if (settings_mode == MODE_ALARM) {
@@ -513,6 +582,9 @@ void clock_process(void *) {
 		} else if (settings_mode == MODE_WIFI) {
 			settings_mode = process_wifi_settings();
 			vTaskDelay(pdMS_TO_TICKS(100));
+		} else if (settings_mode == MODE_SECS) {
+			settings_mode = process_seconds();
+			vTaskDelay(pdMS_TO_TICKS(50));
 		} else {
 			assert(0);
 		}
@@ -630,6 +702,7 @@ void app_main(void) {
 		.intr_type = GPIO_INTR_DISABLE
 	};
 	gpio_config(&button_conf);
+	gpio_isr_register(button_handler, NULL, 0, NULL);
 
 	ds1302_init(&device, DS_CLK, DS_IO, DS_RST);
 	ds1302_write_byte(&device, 0, REGION_CLOCK, REG_CONTROL);

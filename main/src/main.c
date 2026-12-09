@@ -641,8 +641,8 @@ clk_mode_t process_timer() {
 		TIMER_RUN
 	} process_state = TIMER_STOP;
 	clk_mode_t clk_mode = MODE_TIMER;
-	static int temp_timer_hours = 0;
-	static int temp_timer_minutes = 0;
+	static int64_t temp_timer_hours = 0;
+	static int64_t temp_timer_minutes = 0;
 	display_panel_text_t panel_text;
 	display_tube_text_t tube_text = "  bELL  ";
 	snprintf(tube_text, 17, "  bELL  ");
@@ -659,7 +659,7 @@ clk_mode_t process_timer() {
 		bell_display = false;
 		temp_timer_hours = 0;
 		temp_timer_minutes = 0;
-		snprintf(panel_text, 5, "%02i%02i", temp_timer_hours, temp_timer_minutes);
+		snprintf(panel_text, 5, "%02lli%02lli", temp_timer_hours, temp_timer_minutes);
 		if (is_button_pressed(BUTTON_YELLOW_PIN)) {
 			clk_mode = MODE_NORMAL;
 		} else if (is_button_pressed(BUTTON_RED_PIN)) {
@@ -673,7 +673,7 @@ clk_mode_t process_timer() {
 		else if (temp_timer_hours > 99) temp_timer_hours = 0;
 		if (is_button_pressed(BUTTON_RED_PIN)) process_state = TIMER_MINUTES;
 
-		snprintf(panel_text, 5, "%02i%02i", temp_timer_hours, temp_timer_minutes);
+		snprintf(panel_text, 5, "%02lli%02lli", temp_timer_hours, temp_timer_minutes);
 		if (blink_state) {
 			panel_text[0] = ' ';
 			panel_text[1] = ' ';
@@ -690,7 +690,7 @@ clk_mode_t process_timer() {
 			process_state = TIMER_RUN;
 		}
 
-		snprintf(panel_text, 5, "%02i%02i", temp_timer_hours, temp_timer_minutes);
+		snprintf(panel_text, 5, "%02lli%02lli", temp_timer_hours, temp_timer_minutes);
 		if (blink_state) {
 			panel_text[2] = ' ';
 			panel_text[3] = ' ';
@@ -700,7 +700,7 @@ clk_mode_t process_timer() {
 		int64_t dt = timer_stop - esp_timer_get_time();
 		if (dt < 0) dt = 0;
 		snprintf(panel_text, sizeof(panel_text), "%02lli%02lli",
-				(dt/3600000000)%100, (dt/60000000)%60);
+				(dt/3600000000LL)%100, (dt/60000000LL)%60);
 		if (is_button_pressed(BUTTON_YELLOW_PIN)) {
 			clk_mode = MODE_NORMAL;
 		} else if (is_button_pressed(BUTTON_BLACK_PIN)) {
@@ -711,7 +711,7 @@ clk_mode_t process_timer() {
 	} else if (process_state == TIMER_PAUSE) {
 		bell_display = false;
 		snprintf(panel_text, sizeof(panel_text), "%02lli%02lli",
-				(pause_dt/3600000000)%100, (pause_dt/60000000)%60);
+				(pause_dt/3600000000LL)%100, (pause_dt/60000000LL)%60);
 		if (is_button_pressed(BUTTON_BLACK_PIN) && 
 				timer_stop+esp_timer_get_time()+pause_dt > 1000000) {
 			timer_stop = esp_timer_get_time()+pause_dt;

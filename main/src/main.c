@@ -552,6 +552,7 @@ void clock_process(void *) {
 				display_tube_set_text(&display.tube, " GOIDA  \0\0\0\0\0\0\0\0");
 				xSemaphoreGive(display_mutex);
 				xSemaphoreGive(alarm_mutex);
+				vTaskDelay(1000);
 				continue;
 			}
 			xSemaphoreGive(alarm_mutex);
@@ -570,7 +571,6 @@ void clock_process(void *) {
 			} else if (is_button_pressed(BUTTON_RED_PIN)) {
 				if (gpio_get_level(BUTTON_BLACK_PIN)) settings_mode = MODE_TIME;
 			} else {
-				ESP_LOGI("clock_process", "red button: %i", gpio_get_level(BUTTON_RED_PIN));
 				vTaskDelay(pdMS_TO_TICKS(1000));
 			}
 		} else if (settings_mode == MODE_ALARM) {

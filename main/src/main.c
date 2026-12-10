@@ -533,6 +533,9 @@ clk_mode_t process_seconds() {
 			interrupt_disabled = true;
 		} else if (is_button_pressed(BUTTON_YELLOW_PIN)) {
 			clk_mode = MODE_TIMER;
+			intr_time = esp_timer_get_time();
+			interrupt_disabled = true;
+			gpio_intr_disable(BUTTON_BLACK_PIN);
 		}
 	} else if (process_state == SECONDS_STOP) {
 		int64_t dt = time_end-time_begin;
@@ -608,7 +611,7 @@ void alarm_start_process(struct tm *ts) {
 		}
 		xSemaphoreTake(display_mutex, portMAX_DELAY);
 		display_panel_set_text(&display.panel, "CCCP");
-		display_tube_set_text(&display.tube, " GOIDA  \0\0\0\0\0\0\0\0");
+		display_tube_set_text(&display.tube, "CEnSOrEd\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
 		xSemaphoreGive(display_mutex);
 		xSemaphoreGive(alarm_mutex);
 		vTaskDelay(100);

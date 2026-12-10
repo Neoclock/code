@@ -183,8 +183,8 @@ clk_mode_t process_alarm_settings() {
 	if (alarm_state == 2) {
 		if (alarm_hour >= 0) alarm_state = 1;
 		else alarm_state = 0;
-		temp_alarm_hour = alarm_hour;
-		temp_alarm_min = alarm_min;
+		//temp_alarm_hour = alarm_hour;
+		//temp_alarm_min = alarm_min;
 		if (temp_alarm_hour < 0) temp_alarm_hour = 0;
 		if (temp_alarm_min < 0) temp_alarm_min = 0;
 	}

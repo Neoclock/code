@@ -466,9 +466,11 @@ clk_mode_t process_wifi_settings() {
 			if (!symbol) {
 				settings_pos = WIFI_SSID;
 				clk_mode = MODE_NORMAL;
-				wifi_sta_do_disconnect();
-				ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
-				wifi_sta_do_connect(false);
+				if (wifi_config.sta.ssid[0] != '\0') {
+					wifi_sta_do_disconnect();
+					ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+					wifi_sta_do_connect(false);
+				}
 				ssid_size = 0;
 				password_size = 0;
 				wifi_config.sta.ssid[0] = '\0';
@@ -785,7 +787,7 @@ void time_update(void *) {
 	ESP_ERROR_CHECK( nvs_flash_init() );
 	ESP_ERROR_CHECK( esp_netif_init() );
 	ESP_ERROR_CHECK( esp_event_loop_create_default() );
-	ESP_ERROR_CHECK( wifi_connect(default_ssid, default_password) );
+	wifi_connect(default_ssid, default_password);
 
 	if (clock_mode == 0) {
 		ESP_LOGI("time_update", "running SNTP init");
